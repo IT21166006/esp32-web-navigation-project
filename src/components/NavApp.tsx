@@ -33,12 +33,43 @@ const MapView = dynamic(() => import("./MapView"), {
 type GpsPos = LatLng & { acc?: number; speed?: number | null; timestamp?: number };
 type FuelStation = LatLng & { name: string; distanceM: number };
 type WeatherNow = { temperatureC: number; description: string };
+type SpeedBaseline = { position: GpsPos; at: number };
 
 const OFF_ROUTE: Record<Profile, number> = { car: 50, bike: 35, foot: 30 };
 const ARRIVE_RADIUS: Record<Profile, number> = { car: 25, bike: 15, foot: 12 };
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const lower = (s: string) => s.charAt(0).toLowerCase() + s.slice(1);
+
+function estimateSpeed(
+  position: GpsPos,
+  timestamp: number,
+  baseline: SpeedBaseline | null,
+  previousSpeedKmh: number,
+): { speedKmh: number; baseline: SpeedBaseline } {
+  const nativeSpeed = position.speed;
+  if (nativeSpeed != null && Number.isFinite(nativeSpeed) && nativeSpeed > 0.25 && nativeSpeed <= 70) {
+    return { speedKmh: nativeSpeed * 3.6, baseline: { position, at: timestamp } };
+  }
+
+  if (!baseline) return { speedKmh: 0, baseline: { position, at: timestamp } };
+
+  const elapsedSeconds = (timestamp - baseline.at) / 1000;
+  if (elapsedSeconds <= 0) return { speedKmh: previousSpeedKmh, baseline };
+
+  const displacement = haversine(baseline.position, position);
+  const accuracy = Math.max(position.acc ?? 0, baseline.position.acc ?? 0);
+  const minimumMovement = Math.max(3, Math.min(6, accuracy * 0.35));
+  if (elapsedSeconds >= 2 && displacement >= minimumMovement) {
+    const speedKmh = (displacement / elapsedSeconds) * 3.6;
+    return {
+      speedKmh: Number.isFinite(speedKmh) && speedKmh <= 250 ? speedKmh : 0,
+      baseline: { position, at: timestamp },
+    };
+  }
+  if (elapsedSeconds >= 15) return { speedKmh: 0, baseline: { position, at: timestamp } };
+  return { speedKmh: previousSpeedKmh, baseline };
+}
 
 export default function NavApp() {
   const [code, setCode] = useState("");
@@ -104,7 +135,7 @@ export default function NavApp() {
   const tripRequestInFlight = useRef(false);
   const lastTripPostAt = useRef(0);
   const latestSpeedKmh = useRef(0);
-  const speedBaseline = useRef<{ position: GpsPos; at: number } | null>(null);
+  const speedBaseline = useRef<SpeedBaseline | null>(null);
   const eng = useRef({ hint: 0, off: 0, stepKey: -1, said: 0, bs: 0, bt: 0 as number, rerouting: false, lastPush: 0 });
   const tickRef = useRef<(p: GpsPos) => void>(() => {});
 
@@ -251,23 +282,9 @@ export default function NavApp() {
           speed: g.coords.speed,
           timestamp: g.timestamp,
         };
-        const nativeSpeed = p.speed != null && p.speed >= 0 ? p.speed * 3.6 : null;
-        if (nativeSpeed !== null) {
-          latestSpeedKmh.current = nativeSpeed;
-          speedBaseline.current = { position: p, at: g.timestamp };
-        } else {
-          const baseline = speedBaseline.current;
-          const elapsedSeconds = baseline ? (g.timestamp - baseline.at) / 1000 : 0;
-          if (!baseline || elapsedSeconds >= 5) {
-            const displacement = baseline ? haversine(baseline.position, p) : 0;
-            const minimumMovement = Math.max(5, Math.min(20, (p.acc ?? 30) * 0.75));
-            latestSpeedKmh.current =
-              baseline && elapsedSeconds > 0 && displacement >= minimumMovement
-                ? (displacement / elapsedSeconds) * 3.6
-                : 0;
-            speedBaseline.current = { position: p, at: g.timestamp };
-          }
-        }
+        const estimate = estimateSpeed(p, g.timestamp, speedBaseline.current, latestSpeedKmh.current);
+        latestSpeedKmh.current = estimate.speedKmh;
+        speedBaseline.current = estimate.baseline;
         userRef.current = p;
         setUser(p);
         refreshLocalData(p);
@@ -420,8 +437,7 @@ export default function NavApp() {
   }, []);
 
   const pushIdle = useCallback(() => {
-    const location = userRef.current;
-    const speed = location?.speed != null && location.speed >= 0 ? location.speed * 3.6 : latestSpeedKmh.current;
+    const speed = latestSpeedKmh.current;
     return push({
       s: 0,
       m: 0,
@@ -519,7 +535,9 @@ export default function NavApp() {
     const mm = miniMap(r, ni.snap);
     setInfo(ni);
     setHeading(mm.heading);
-    const spd = p.speed != null && p.speed >= 0 ? p.speed * 3.6 : latestSpeedKmh.current;
+    const spd = simActiveRef.current && p.speed != null && p.speed > 0
+      ? p.speed * 3.6
+      : latestSpeedKmh.current;
     setSpeedKmh(spd);
 
     if (!simActiveRef.current) {

@@ -81,9 +81,9 @@ export default async function SetupPage() {
       <Section n={0} title="How it works">
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ["📱 Phone / PC browser", "Provides GPS, nearby weather, nearest fuel station and turn-by-turn navigation. Keep this page open with location permission to record trips."],
+            ["📱 Phone / PC browser", "Provides GPS, nearest fuel station and turn-by-turn navigation. Keep this page open with location permission to record trips."],
             ["☁️ Web server (this app)", "Uses free Open-Meteo weather data and stores trip summaries with GPS speed samples for the dashboard."],
-            ["🔌 ESP32", "Connects to WiFi, gets local time from free NTP servers, updates six OLED screens, keeps a GPS-based odometer and plays turn alert beeps."],
+            ["🔌 ESP32", "Connects to WiFi, gets local time from free NTP servers and local weather from Open-Meteo, updates six OLED screens, keeps a GPS-based odometer and plays turn alert beeps."],
           ].map(([t, d]) => (
             <div key={t} className="rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
               <div className="font-semibold text-slate-900">{t}</div>
@@ -247,8 +247,9 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
             start navigation to the nearest listed station.
           </li>
           <li>
-            Keep the phone app open and allow location access for GPS, time, weather, fuel-station lookup and button-triggered
-            navigation. Weather and fuel data use Open-Meteo and OpenStreetMap. The odometer is an estimate from GPS movement,
+            Keep the phone app open and allow location access for GPS, weather location, fuel-station lookup and button-triggered
+            navigation. The ESP32 refreshes weather from Open-Meteo using the phone's latest GPS coordinates; fuel data uses OpenStreetMap.
+            The odometer is an estimate from GPS movement,
             shown to 0.01 km; it is not a wheel-sensor measurement.
           </li>
           <li>

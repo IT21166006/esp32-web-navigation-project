@@ -250,6 +250,61 @@ uint32_t splashStarted = 0;
 volatile uint8_t screenIndex = 0;
 volatile uint8_t fuelCommandStatus = 0;
 
+const char* weatherDescription(int code) {
+  if (code == 0) return "Clear";
+  if (code == 1) return "Mostly clear";
+  if (code == 2) return "Partly cloudy";
+  if (code == 3) return "Overcast";
+  if (code == 45 || code == 48) return "Fog";
+  if (code >= 51 && code <= 57) return "Drizzle";
+  if (code >= 61 && code <= 67) return "Rain";
+  if (code >= 71 && code <= 77) return "Snow";
+  if (code >= 80 && code <= 82) return "Rain showers";
+  if (code >= 85 && code <= 86) return "Snow showers";
+  if (code >= 95 && code <= 99) return "Thunderstorm";
+  return "Unknown";
+}
+
+bool fetchWeather(HTTPClient& http, WiFiClientSecure& secure, double latitude, double longitude) {
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(latitude, 6) +
+    "&longitude=" + String(longitude, 6) +
+    "&current=temperature_2m,weather_code&temperature_unit=celsius&timezone=auto";
+  if (!http.begin(secure, url)) {
+    Serial.println("Weather request could not connect");
+    return false;
+  }
+
+  const int responseCode = http.GET();
+  if (responseCode != HTTP_CODE_OK) {
+    Serial.printf("Weather HTTP error: %d\n", responseCode);
+    http.end();
+    return false;
+  }
+
+  JsonDocument weatherDoc;
+  const DeserializationError error = deserializeJson(weatherDoc, http.getStream());
+  http.end();
+  if (error) {
+    Serial.printf("Weather JSON error: %s\n", error.c_str());
+    return false;
+  }
+
+  const float temperatureC = weatherDoc["current"]["temperature_2m"] | -100.0f;
+  const int code = weatherDoc["current"]["weather_code"] | -1;
+  if (!isfinite(temperatureC) || temperatureC <= -99.0f || code < 0) {
+    Serial.println("Weather response is missing current conditions");
+    return false;
+  }
+
+  const char* description = weatherDescription(code);
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  nav.tempC = temperatureC;
+  strlcpy(nav.weather, description, sizeof(nav.weather));
+  xSemaphoreGive(mtx);
+  Serial.printf("Weather updated: %.1f C, %s\n", temperatureC, description);
+  return true;
+}
+
 // ---------- network task (core 0) ----------
 void netTask(void*) {
   WiFiClientSecure secure;
@@ -272,8 +327,12 @@ void netTask(void*) {
   double odometerAnchorLat = 0, odometerAnchorLng = 0;
   uint32_t odometerAnchorAt = 0;
   bool ntpConfigured = false;
+  bool weatherAttempted = false;
+  uint32_t lastWeatherAttempt = 0;
 
   for (;;) {
+    bool shouldFetchWeather = false;
+    double weatherLatitude = 0, weatherLongitude = 0;
     if (WiFi.status() != WL_CONNECTED) {
       wifiOk = false;
       linkOk = false;
@@ -305,6 +364,9 @@ void netTask(void*) {
           double longitude = doc["lng"] | 0.0;
           float accuracy = doc["acc"] | 1000.0f;
           float reportedSpeedKmh = doc["spd"] | 0.0f;
+          float reportedTempC = doc["tempC"] | -100.0f;
+          const char* reportedWeather = doc["weather"] | "";
+          const bool hasReportedWeather = isfinite(reportedTempC) && reportedTempC > -99.0f;
           uint32_t sampleAt = millis();
 
           xSemaphoreTake(mtx, portMAX_DELAY);
@@ -318,13 +380,18 @@ void netTask(void*) {
           nav.lat = latitude;
           nav.lng = longitude;
           nav.acc = accuracy;
-          nav.tempC = doc["tempC"] | -100.0f;
+          if (hasReportedWeather) {
+            nav.tempC = reportedTempC;
+            strlcpy(nav.weather, reportedWeather, sizeof(nav.weather));
+          } else if (nav.tempC <= -99.0f) {
+            nav.tempC = -100.0f;
+            strlcpy(nav.weather, reportedWeather, sizeof(nav.weather));
+          }
           nav.fuelDistanceM = doc["fuelDistanceM"] | -1;
           nav.fuelLat = doc["fuelLat"] | 0.0;
           nav.fuelLng = doc["fuelLng"] | 0.0;
           strlcpy(nav.localTime, doc["localTime"] | "", sizeof(nav.localTime));
           strlcpy(nav.localDate, doc["localDate"] | "", sizeof(nav.localDate));
-          strlcpy(nav.weather, doc["weather"] | "", sizeof(nav.weather));
           strlcpy(nav.fuelName, doc["fuelName"] | "", sizeof(nav.fuelName));
           strlcpy(nav.t,  doc["t"]  | "", sizeof(nav.t));
           strlcpy(nav.st, doc["st"] | "", sizeof(nav.st));
@@ -387,6 +454,15 @@ void netTask(void*) {
           }
           xSemaphoreGive(mtx);
 
+          if (hasGps && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180 &&
+              (!weatherAttempted || millis() - lastWeatherAttempt >= 600000)) {
+            shouldFetchWeather = true;
+            weatherLatitude = latitude;
+            weatherLongitude = longitude;
+            weatherAttempted = true;
+            lastWeatherAttempt = millis();
+          }
+
           uint32_t bs = doc["bs"] | 0;
           uint8_t  bt = doc["bt"] | 0;
           if (firstPoll) { lastBs = bs; firstPoll = false; }
@@ -405,6 +481,8 @@ void netTask(void*) {
     } else {
       linkOk = false;
     }
+
+    if (shouldFetchWeather) fetchWeather(http, secure, weatherLatitude, weatherLongitude);
 
     if (pendingFuelCommand) {
       pendingFuelCommand = false;
@@ -609,6 +687,12 @@ void drawClockPage() {
 void drawSpeedPage(const Nav& n) {
   u8g2.setFont(u8g2_font_6x10_tr);
   drawCentered("SPEED", 12);
+  if (!n.gps) {
+    u8g2.setFont(u8g2_font_5x7_tr);
+    drawCentered("Open app + allow GPS", 39);
+    drawCentered("Phone GPS required", 52);
+    return;
+  }
   char value[12];
   snprintf(value, sizeof(value), "%.0f", n.spd);
   u8g2.setFont(u8g2_font_logisoso32_tn);
@@ -633,7 +717,7 @@ void drawWeatherPage(const Nav& n) {
   drawCentered("LOCAL WEATHER", 12);
   if (n.tempC <= -99.0f) {
     u8g2.setFont(u8g2_font_5x7_tr);
-    drawCentered(n.weather[0] ? n.weather : "Waiting for phone data", 38);
+    drawCentered(n.weather[0] ? n.weather : (n.gps ? "Fetching weather" : "Open app + allow GPS"), 38);
     return;
   }
   char value[16];

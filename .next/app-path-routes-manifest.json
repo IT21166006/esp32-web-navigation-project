@@ -1,0 +1,15 @@
+{
+  "/_global-error/page": "/_global-error",
+  "/_not-found/page": "/_not-found",
+  "/api/firmware/route": "/api/firmware",
+  "/api/fuel/route": "/api/fuel",
+  "/api/geocode/route": "/api/geocode",
+  "/api/health/route": "/api/health",
+  "/api/nav/command/route": "/api/nav/command",
+  "/api/nav/state/route": "/api/nav/state",
+  "/api/nav/update/route": "/api/nav/update",
+  "/api/route/route": "/api/route",
+  "/api/weather/route": "/api/weather",
+  "/page": "/",
+  "/setup/page": "/setup"
+}

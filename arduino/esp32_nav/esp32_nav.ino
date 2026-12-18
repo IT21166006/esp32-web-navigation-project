@@ -45,8 +45,9 @@
 #include <SPI.h>
 #include <Preferences.h>
 #include <math.h>
+#include <time.h>
 
-// ====================== EDIT THESE 4 LINES ======================
+// ====================== EDIT THESE SETTINGS ====================
 const char* WIFI_SSID  = "YOUR_WIFI_NAME";
 const char* WIFI_PASS  = "YOUR_WIFI_PASSWORD";
 // Address of the web app, WITHOUT a trailing slash. Examples:
@@ -55,6 +56,7 @@ const char* WIFI_PASS  = "YOUR_WIFI_PASSWORD";
 const char* SERVER_URL = "https://esp32-web-navigation-project.vercel.app/";
 // Pairing code shown in the web app (tap the "ESP32 offline" chip, top right of the panel)
 const char* PAIR_CODE  = "ABC123";
+const char* TIME_ZONE  = "UTC-5:30";  // POSIX TZ for Asia/Colombo (UTC+05:30)
 // ================================================================
 
 // ---------- pins ----------
@@ -226,7 +228,7 @@ struct Nav {
 
 void drawMiniMap(const Nav& n);
 void drawNavigation(const Nav& n, bool link);
-void drawClockPage(const Nav& n);
+void drawClockPage();
 void drawSpeedPage(const Nav& n);
 void drawWeatherPage(const Nav& n);
 void drawFuelPage(const Nav& n);
@@ -264,14 +266,18 @@ void netTask(void*) {
   while (baseUrl.endsWith("/")) baseUrl.remove(baseUrl.length() - 1);
   const bool useTls = baseUrl.startsWith("https");
   bool previousFix = false;
-  bool previousWasNavigating = false;
   double previousLat = 0, previousLng = 0;
   uint32_t previousFixAt = 0;
+  bool odometerAnchorValid = false;
+  double odometerAnchorLat = 0, odometerAnchorLng = 0;
+  uint32_t odometerAnchorAt = 0;
+  bool ntpConfigured = false;
 
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       wifiOk = false;
       linkOk = false;
+      ntpConfigured = false;
       WiFi.disconnect();
       WiFi.begin(WIFI_SSID, WIFI_PASS);
       uint32_t t0 = millis();
@@ -279,6 +285,10 @@ void netTask(void*) {
       if (WiFi.status() != WL_CONNECTED) continue;
     }
     wifiOk = true;
+    if (!ntpConfigured) {
+      configTzTime(TIME_ZONE, "pool.ntp.org", "time.google.com");
+      ntpConfigured = true;
+    }
 
     String url = baseUrl + "/api/nav/state?code=" + String(PAIR_CODE);
     bool began = useTls ? http.begin(secure, url) : http.begin(plain, url);
@@ -294,6 +304,7 @@ void netTask(void*) {
           double latitude = doc["lat"] | 0.0;
           double longitude = doc["lng"] | 0.0;
           float accuracy = doc["acc"] | 1000.0f;
+          float reportedSpeedKmh = doc["spd"] | 0.0f;
           uint32_t sampleAt = millis();
 
           xSemaphoreTake(mtx, portMAX_DELAY);
@@ -323,8 +334,13 @@ void netTask(void*) {
             if (nav.np < sizeof(nav.pts)) nav.pts[nav.np++] = (uint8_t)(v.as<int>());
           }
 
-          if (nextState == 1 && hasGps && accuracy <= 50.0f) {
-            if (previousWasNavigating && previousFix && sampleAt - previousFixAt <= 10000) {
+          if (hasGps && accuracy <= 50.0f) {
+            if (!previousFix) {
+              odometerAnchorLat = latitude;
+              odometerAnchorLng = longitude;
+              odometerAnchorAt = sampleAt;
+              odometerAnchorValid = true;
+            } else if (sampleAt - previousFixAt <= 10000) {
               const double rad = PI / 180.0;
               const double lat1 = previousLat * rad, lat2 = latitude * rad;
               const double dLat = (latitude - previousLat) * rad;
@@ -333,19 +349,41 @@ void netTask(void*) {
                 cos(lat1) * cos(lat2) * sin(dLng / 2) * sin(dLng / 2);
               const double distance = 6371000.0 * 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
               const double seconds = (sampleAt - previousFixAt) / 1000.0;
-              if (distance >= 2.0 && seconds > 0 && distance / seconds <= 55.0) {
+              bool counted = false;
+              if (reportedSpeedKmh >= 3.0f && distance >= 1.0 && seconds > 0 && distance / seconds <= 55.0) {
                 odometerMeters += (uint32_t)lround(distance);
                 odometerDirty = true;
+                counted = true;
+              }
+              if (!counted && odometerAnchorValid) {
+                const double anchorLat1 = odometerAnchorLat * rad;
+                const double anchorLat2 = latitude * rad;
+                const double anchorDLat = (latitude - odometerAnchorLat) * rad;
+                const double anchorDLng = (longitude - odometerAnchorLng) * rad;
+                const double anchorA = sin(anchorDLat / 2) * sin(anchorDLat / 2) +
+                  cos(anchorLat1) * cos(anchorLat2) * sin(anchorDLng / 2) * sin(anchorDLng / 2);
+                const double anchorDistance = 6371000.0 * 2.0 * atan2(sqrt(anchorA), sqrt(1.0 - anchorA));
+                const double anchorSeconds = (sampleAt - odometerAnchorAt) / 1000.0;
+                const double minDistance = fmax(4.0, fmin(30.0, accuracy * 1.5));
+                if (anchorDistance >= minDistance && anchorSeconds > 0 && anchorDistance / anchorSeconds <= 55.0) {
+                  odometerMeters += (uint32_t)lround(anchorDistance);
+                  odometerDirty = true;
+                  counted = true;
+                }
+              }
+              if (counted) {
+                odometerAnchorLat = latitude;
+                odometerAnchorLng = longitude;
+                odometerAnchorAt = sampleAt;
               }
             }
             previousLat = latitude;
             previousLng = longitude;
             previousFixAt = sampleAt;
             previousFix = true;
-            previousWasNavigating = true;
           } else {
             previousFix = false;
-            previousWasNavigating = false;
+            odometerAnchorValid = false;
           }
           xSemaphoreGive(mtx);
 
@@ -550,33 +588,22 @@ void drawBig(const char* a, const char* b) {
   drawCentered(b, 61);
 }
 
-void drawBikeIcon() {
-  u8g2.drawCircle(34, 27, 11);
-  u8g2.drawCircle(94, 27, 11);
-  u8g2.drawLine(34, 27, 52, 27);
-  u8g2.drawLine(52, 27, 67, 12);
-  u8g2.drawLine(67, 12, 78, 27);
-  u8g2.drawLine(78, 27, 52, 27);
-  u8g2.drawLine(52, 27, 45, 13);
-  u8g2.drawLine(45, 13, 57, 13);
-  u8g2.drawLine(78, 27, 87, 12);
-  u8g2.drawLine(82, 12, 91, 12);
-}
+void drawClockPage() {
+  struct tm localTime;
+  char timeText[8] = "";
+  char dateText[16] = "";
+  const bool timeReady = getLocalTime(&localTime, 5) && localTime.tm_year >= (2020 - 1900);
+  if (timeReady) {
+    strftime(timeText, sizeof(timeText), "%H:%M", &localTime);
+    strftime(dateText, sizeof(dateText), "%d %b %Y", &localTime);
+  }
 
-void drawWelcomeTitle() {
-  drawBikeIcon();
   u8g2.setFont(u8g2_font_6x10_tr);
-  drawCentered("TDmaxer", 49);
-  drawCentered("Bike Navigator", 62);
-}
-
-void drawClockPage(const Nav& n) {
-  u8g2.setFont(u8g2_font_6x10_tr);
-  drawCentered("LOCAL TIME", 12);
+  drawCentered("TIME / DATE", 12);
   u8g2.setFont(u8g2_font_logisoso24_tr);
-  drawCentered(n.localTime[0] ? n.localTime : "--:--", 43);
+  drawCentered(timeReady ? timeText : "--:--", 43);
   u8g2.setFont(u8g2_font_6x10_tr);
-  drawCentered(n.localDate[0] ? n.localDate : "Waiting for phone", 61);
+  drawCentered(timeReady ? dateText : "Syncing NTP...", 61);
 }
 
 void drawSpeedPage(const Nav& n) {
@@ -649,7 +676,7 @@ void updateButton() {
   static bool clickPending = false;
   const uint32_t now = millis();
 
-  if (now - splashStarted < 5000) return;
+  if (now - splashStarted < 3000) return;
   const int reading = digitalRead(BTN_PIN);
   if (reading != lastReading) {
     lastChange = now;
@@ -757,12 +784,10 @@ void loop() {
     const uint32_t startupMs = millis() - splashStarted;
     if (startupMs < 3000) {
       u8g2.drawXBM(0, 0, 128, 64, splashBitmap);
-    } else if (startupMs < 5000) {
-      drawWelcomeTitle();
     } else {
       switch (screenIndex) {
         case 1:
-          drawClockPage(n);
+          drawClockPage();
           break;
         case 2:
           drawSpeedPage(n);

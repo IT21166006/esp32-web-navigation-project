@@ -61,6 +61,7 @@ export default async function SetupPage() {
     ["RES (RST)", "GPIO 17", "Reset"],
     ["DC", "GPIO 16", "Data / Command"],
     ["CS", "GPIO 5", "Chip select"],
+    ["Button", "GPIO 27 ↔ GND", "Short press cycles screens; double-click on fuel screen starts navigation"],
   ];
 
   return (
@@ -69,7 +70,7 @@ export default async function SetupPage() {
         <div>
           <h1 className="text-3xl font-bold text-slate-900">ESP Navigator – setup guide</h1>
           <p className="mt-1 text-slate-600">
-            ESP32 WROOM + 0.96″ 7-pin OLED + tiny speaker &nbsp;→&nbsp; live turn-by-turn navigation with voice.
+            ESP32 WROOM + 0.96″ 7-pin OLED + tiny speaker &nbsp;→&nbsp; live navigation, six screens and audible turn beeps.
           </p>
         </div>
         <Link href="/" className="rounded-full bg-blue-600 px-5 py-2 font-semibold text-white shadow hover:bg-blue-700">
@@ -80,9 +81,9 @@ export default async function SetupPage() {
       <Section n={0} title="How it works">
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ["📱 Phone / PC browser", "Web app asks for GPS permission, lets you pick start + destination, calculates the route and tracks you in real time. It speaks the directions."],
-            ["☁️ Web server (this app)", "Stores the newest navigation state for your pairing code: next turn, distance, street, ETA and a mini-map of the route ahead."],
-            ["🔌 ESP32", "Connects to your WiFi, asks the server once a second, draws the arrow + mini-map on the OLED and beeps on the speaker."],
+            ["📱 Phone / PC browser", "Provides GPS, local date/time, current-area weather, nearest fuel station and turn-by-turn navigation. Spoken directions are optional."],
+            ["☁️ Web server (this app)", "Stores the live navigation/display data and forwards the ESP32 fuel-station navigation request to the phone app."],
+            ["🔌 ESP32", "Connects to WiFi, updates six OLED screens, keeps a GPS-based odometer and plays turn alert beeps on the speaker."],
           ].map(([t, d]) => (
             <div key={t} className="rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
               <div className="font-semibold text-slate-900">{t}</div>
@@ -179,7 +180,7 @@ const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 
             <Code>PAIR_CODE</Code> – 4 to 12 letters/digits. Open the map app, tap the <b>ESP32 offline</b> chip and you will see (and
             can change) your code. Both sides must match.
           </li>
-          <li>Click <b>Upload</b>. Open Serial Monitor at 115200 baud to see status. The OLED shows “Ready – open web app”.</li>
+          <li>Click <b>Upload</b>. Open Serial Monitor at 115200 baud to see status. The logo splash displays for 3 seconds, followed by the TDmaxer Bike Navigator title.</li>
         </ul>
         <details className="rounded-xl border border-slate-200">
           <summary className="cursor-pointer select-none rounded-xl bg-slate-50 px-4 py-3 font-semibold text-slate-800">
@@ -202,7 +203,7 @@ const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 
           <b>all free, no API keys needed</b> (a Google Maps version would need a billing-enabled API key; this keeps your setup
           simple and the turn-by-turn data is just as good).
         </p>
-        <Pre copy>{`# 1) install & create the database table
+        <Pre copy>{`        # 1) install & create/update the database tables
 npm install
 npx drizzle-kit push
 
@@ -229,8 +230,18 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
             <b>destination</b> (search or tap the map → “Set as destination”). Pick Drive / Bike / Walk.
           </li>
           <li>
-            Press <b>Start navigation</b>. The phone speaks, the OLED shows the arrow, distance to the next turn, street name, a
-            rotating mini-map of the route and remaining distance/time, and the speaker beeps before each turn.
+            Press <b>Start navigation</b>. Screen 1 shows the turn, mini-map and remaining distance/time; the ESP32 speaker beeps
+            before turns. Phone speech can be enabled with the speaker toggle.
+          </li>
+          <li>
+            Wire a momentary button between <Code>GPIO 27</Code> and <Code>GND</Code>. A short press cycles through navigation,
+            clock/date, speed, odometer, weather and nearest fuel. Double-click on the fuel screen to replace the destination and
+            start navigation to the nearest listed station.
+          </li>
+          <li>
+            Keep the phone app open and allow location access for GPS, time, weather, fuel-station lookup and button-triggered
+            navigation. Weather and fuel data use Open-Meteo and OpenStreetMap. The odometer is an estimate from GPS movement,
+            shown to 0.01 km; it is not a wheel-sensor measurement.
           </li>
           <li>
             If you leave the route the app says “Off route, recalculating” and automatically plans a new one.
@@ -256,7 +267,10 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
   "st": "Main Street",
   "rem": 12400, "eta": 1100, "spd": 34,   // metres left, seconds left, km/h
   "p": [27,52, 27,30, 40,12],             // mini-map polyline (x,y pixels, you at 27,52)
-  "bs": 7, "bt": 2   // beep sequence counter + type (1 prepare, 2 now, 3 arrive, 4 reroute, 5 start)
+  "bs": 7, "bt": 2,   // beep sequence counter + type (1 prepare, 2 now, 3 arrive, 4 reroute, 5 start)
+  "localTime": "17:45:00", "localDate": "18 Dec 2026",
+  "tempC": 27.1, "weather": "Partly cloudy",
+  "fuelName": "Fuel station", "fuelDistanceM": 850
 }`}</Pre>
       </Section>
 

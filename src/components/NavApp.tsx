@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ManeuverIcon from "./ManeuverIcon";
 import PlaceInput, { type Place } from "./PlaceInput";
 import {
@@ -31,6 +31,8 @@ const MapView = dynamic(() => import("./MapView"), {
 });
 
 type GpsPos = LatLng & { acc?: number; speed?: number | null };
+type FuelStation = LatLng & { name: string; distanceM: number };
+type WeatherNow = { temperatureC: number; description: string };
 
 const OFF_ROUTE: Record<Profile, number> = { car: 50, bike: 35, foot: 30 };
 const ARRIVE_RADIUS: Record<Profile, number> = { car: 25, bike: 15, foot: 12 };
@@ -60,7 +62,11 @@ export default function NavApp() {
   const [info, setInfo] = useState<NavInfo | null>(null);
   const [heading, setHeading] = useState(0);
   const [speedKmh, setSpeedKmh] = useState(0);
-  const [voiceOn, setVoiceOn] = useState(true);
+  const [weather, setWeather] = useState<WeatherNow | null>(null);
+  const [weatherStatus, setWeatherStatus] = useState("Waiting for GPS");
+  const [fuelStation, setFuelStation] = useState<FuelStation | null>(null);
+  const [fuelStatus, setFuelStatus] = useState("Waiting for GPS");
+  const [voiceOn, setVoiceOn] = useState(false);
   const [picked, setPicked] = useState<(LatLng & { label?: string }) | null>(null);
   const [deviceOnline, setDeviceOnline] = useState(false);
   const [showDevice, setShowDevice] = useState(false);
@@ -71,10 +77,24 @@ export default function NavApp() {
 
   // refs mirror state for use inside timers / GPS callbacks
   const userRef = useRef<GpsPos | null>(null);
+  const fuelStationRef = useRef<FuelStation | null>(null);
+  const weatherRef = useRef<WeatherNow | null>(null);
+  const weatherStatusRef = useRef("Waiting for GPS");
+  const fuelStatusRef = useRef("Waiting for GPS");
+  const lastWeatherFetch = useRef(0);
+  const lastWeatherPosition = useRef<LatLng | null>(null);
+  const lastFuelFetch = useRef(0);
+  const lastFuelPosition = useRef<LatLng | null>(null);
+  const commandPollInFlight = useRef(false);
+  const profileRef = useRef(profile);
+  const beginNavigationHandler = useRef<
+    ((route: Route, target: Place, selectedStart: Place | null, requestedSim: boolean) => Promise<void>) | null
+  >(null);
   const routeRef = useRef<Route | null>(null);
   const navRef = useRef(false);
   const simActiveRef = useRef(false);
-  const voiceRef = useRef(true);
+  const simPosRef = useRef<GpsPos | null>(null);
+  const voiceRef = useRef(false);
   const codeRef = useRef("");
   const simDist = useRef(0);
   const simMultRef = useRef(3);
@@ -93,6 +113,13 @@ export default function NavApp() {
   useEffect(() => {
     simMultRef.current = simMult;
   }, [simMult]);
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+  useEffect(() => {
+    fuelStationRef.current = fuelStation;
+    weatherRef.current = weather;
+  }, [fuelStation, weather]);
 
   // pairing code
   useEffect(() => {
@@ -106,6 +133,69 @@ export default function NavApp() {
   }, []);
 
   // GPS permission + tracking
+  const refreshLocalData = (p: GpsPos) => {
+    const now = Date.now();
+    const previousFuelPosition = lastFuelPosition.current;
+    const movedForFuel = !previousFuelPosition || haversine(previousFuelPosition, p) >= 1000;
+
+    if (
+      now - lastWeatherFetch.current >= 10 * 60 * 1000 ||
+      !lastWeatherPosition.current ||
+      haversine(lastWeatherPosition.current, p) >= 5000
+    ) {
+      lastWeatherFetch.current = now;
+      lastWeatherPosition.current = p;
+      weatherStatusRef.current = "Updating weather…";
+      setWeatherStatus("Updating weather…");
+      void fetch(`/api/weather?lat=${p.lat}&lng=${p.lng}`, { cache: "no-store" })
+        .then(async (response) => {
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error ?? "Weather unavailable");
+          const result: WeatherNow = { temperatureC: data.temperatureC, description: data.description };
+          weatherRef.current = result;
+          weatherStatusRef.current = "";
+          setWeather(result);
+          setWeatherStatus("");
+        })
+        .catch((error: unknown) => {
+          weatherRef.current = null;
+          setWeather(null);
+          const message = error instanceof Error ? error.message : "Weather unavailable";
+          weatherStatusRef.current = message;
+          setWeatherStatus(message);
+        });
+    }
+
+    if (now - lastFuelFetch.current >= 5 * 60 * 1000 || movedForFuel) {
+      lastFuelFetch.current = now;
+      lastFuelPosition.current = p;
+      fuelStatusRef.current = "Finding nearby fuel…";
+      setFuelStatus("Finding nearby fuel…");
+      void fetch(`/api/fuel?lat=${p.lat}&lng=${p.lng}`, { cache: "no-store" })
+        .then(async (response) => {
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error ?? "Fuel station unavailable");
+          const result: FuelStation = {
+            name: data.name,
+            lat: data.lat,
+            lng: data.lng,
+            distanceM: data.distanceM,
+          };
+          fuelStationRef.current = result;
+          fuelStatusRef.current = "";
+          setFuelStation(result);
+          setFuelStatus("");
+        })
+        .catch((error: unknown) => {
+          fuelStationRef.current = null;
+          setFuelStation(null);
+          const message = error instanceof Error ? error.message : "Fuel station unavailable";
+          fuelStatusRef.current = message;
+          setFuelStatus(message);
+        });
+    }
+  };
+
   const startGps = () => {
     if (!("geolocation" in navigator)) {
       setGpsErr("This browser has no GPS / geolocation support.");
@@ -122,6 +212,7 @@ export default function NavApp() {
         };
         userRef.current = p;
         setUser(p);
+        refreshLocalData(p);
         setGpsErr("");
         if (firstFix.current) {
           firstFix.current = false;
@@ -209,42 +300,89 @@ export default function NavApp() {
     };
   }, [startPlace, destPlace, profile, hasUser]);
 
-  const speak = (text: string) => {
+  const speak = useCallback((text: string) => {
     if (!voiceRef.current || typeof window === "undefined" || !window.speechSynthesis) return;
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "en-US";
     u.rate = 1;
     window.speechSynthesis.speak(u);
-  };
+  }, []);
 
-  const push = async (payload: Record<string, unknown>) => {
+  const push = useCallback(async (payload: Record<string, unknown>) => {
     if (!codeRef.current) return;
     eng.current.lastPush = Date.now();
     try {
+      const location = simActiveRef.current ? simPosRef.current : userRef.current;
+      const now = new Date();
+      const localTime = now.toLocaleTimeString("en-GB", { hour12: false });
+      const localDate = now.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      const currentWeather = weatherRef.current;
+      const station = fuelStationRef.current;
       const r = await fetch("/api/nav/update", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: codeRef.current, payload: { ...payload, ts: Date.now() } }),
+        body: JSON.stringify({
+          code: codeRef.current,
+          payload: {
+            gps: !!location,
+            lat: location?.lat ?? 0,
+            lng: location?.lng ?? 0,
+            acc: simActiveRef.current ? 5 : (location?.acc ?? 1000),
+            localTime,
+            localDate,
+            tempC: currentWeather?.temperatureC ?? -100,
+            weather: currentWeather?.description ?? weatherStatusRef.current,
+            fuelName: station?.name ?? fuelStatusRef.current,
+            fuelDistanceM: station?.distanceM ?? -1,
+            fuelLat: station?.lat ?? 0,
+            fuelLng: station?.lng ?? 0,
+            ...payload,
+            ts: Date.now(),
+          },
+        }),
       });
       const d = await r.json();
       setDeviceOnline(!!d.deviceOnline);
     } catch {
-      /* ignore transient network errors */
+      setDeviceOnline(false);
     }
-  };
+  }, []);
 
-  const pushIdle = () =>
-    push({ s: 0, m: 0, d: 0, t: "Waiting for route", st: "", rem: 0, eta: 0, spd: 0, p: [], bs: eng.current.bs, bt: 0 });
+  const pushIdle = useCallback(() => {
+    const location = userRef.current;
+    const speed = location?.speed != null && location.speed >= 0 ? location.speed * 3.6 : 0;
+    return push({
+      s: 0,
+      m: 0,
+      d: 0,
+      t: "Waiting for route",
+      st: "",
+      rem: 0,
+      eta: 0,
+      spd: Math.round(speed * 10) / 10,
+      p: [],
+      bs: eng.current.bs,
+      bt: 0,
+    });
+  }, [push]);
 
-  /** Speak on the phone + tell the ESP32 to play a beep pattern. */
-  const event = (bt: number, text: string) => {
+  useEffect(() => {
+    if (!code) return;
+    const timer = setInterval(() => {
+      if (!navRef.current) void pushIdle();
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [code, pushIdle]);
+
+  /** Optionally speak on the phone and notify the ESP32 to play a beep pattern. */
+  const event = useCallback((bt: number, text: string) => {
     eng.current.bs += 1;
     eng.current.bt = bt;
     speak(text);
-  };
+  }, [speak]);
 
-  const buildPayload = (s: number, ni: NavInfo, p: number[], spd: number) => ({
+  const buildPayload = useCallback((s: number, ni: NavInfo, p: number[], spd: number) => ({
     s,
     m: ni.next.maneuver,
     d: Math.round(ni.distToNext),
@@ -252,11 +390,11 @@ export default function NavApp() {
     st: ni.next.street.slice(0, 28),
     rem: Math.round(ni.remaining),
     eta: Math.round(ni.eta),
-    spd: Math.round(spd),
+    spd: Math.round(spd * 10) / 10,
     p,
     bs: eng.current.bs,
     bt: eng.current.bt,
-  });
+  }), []);
 
   const reroute = async (p: GpsPos) => {
     const e = eng.current;
@@ -294,7 +432,9 @@ export default function NavApp() {
     event(BEEP.ARRIVE, "You have arrived at your destination.");
     void push({ ...buildPayload(2, ni, [], 0), m: M.ARRIVE, d: 0, rem: 0, eta: 0, t: "You have arrived" });
     navRef.current = false;
+    simActiveRef.current = false;
     setNavigating(false);
+    setSimActive(false);
     setArrived(true);
     releaseWake();
   };
@@ -362,33 +502,39 @@ export default function NavApp() {
       if (!r) return;
       const v = simSpeed[r.profile] * simMultRef.current;
       simDist.current = Math.min(r.distance, simDist.current + v);
-      setSimPos({ ...pointAt(r, simDist.current).pos, speed: v });
+      const nextPos = { ...pointAt(r, simDist.current).pos, speed: v };
+      simPosRef.current = nextPos;
+      setSimPos(nextPos);
     }, 1000);
     return () => clearInterval(t);
   }, [navigating, simActive, route]);
 
-  const requestWake = async () => {
+  const requestWake = useCallback(async () => {
     try {
       const nav = navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<{ release: () => Promise<void> }> } };
       wakeLock.current = (await nav.wakeLock?.request("screen")) ?? null;
     } catch {
       /* not supported */
     }
-  };
+  }, []);
   const releaseWake = () => {
     wakeLock.current?.release().catch(() => {});
     wakeLock.current = null;
   };
 
-  const startNav = async () => {
-    if (!route || !destPlace) return;
+  const beginNavigation = useCallback(async (
+    initialRoute: Route,
+    target: Place,
+    selectedStart: Place | null,
+    requestedSim: boolean,
+  ) => {
     setNotice("");
     setArrived(false);
-    let r = route;
-    let sim = wantSim;
+    let r = initialRoute;
+    let sim = requestedSim;
     const here = userRef.current;
 
-    if (!startPlace) {
+    if (!selectedStart) {
       if (!here && !sim) {
         setNotice("Waiting for GPS. Allow location access first.");
         return;
@@ -397,7 +543,7 @@ export default function NavApp() {
         // route was computed from an older position – refresh from where we are now
         try {
           const res = await fetch(
-            `/api/route?profile=${profile}&from=${here.lat},${here.lng}&to=${destPlace.lat},${destPlace.lng}`,
+            `/api/route?profile=${profile}&from=${here.lat},${here.lng}&to=${target.lat},${target.lng}`,
           );
           const parsed = res.ok ? parseRoute(await res.json(), profile) : null;
           if (parsed) r = parsed;
@@ -405,7 +551,7 @@ export default function NavApp() {
           /* keep existing route */
         }
       }
-    } else if (!sim && (!here || haversine(here, startPlace) > 200)) {
+    } else if (!sim && (!here || haversine(here, selectedStart) > 200)) {
       sim = true;
       setNotice("Your GPS is far from the chosen start point, so a simulated drive from the start point is used.");
     }
@@ -416,7 +562,9 @@ export default function NavApp() {
     simDist.current = 0;
     simActiveRef.current = sim;
     setSimActive(sim);
-    setSimPos({ ...r.coords[0], speed: 0 });
+    const initialSimPosition = { ...r.coords[0], speed: 0 };
+    simPosRef.current = initialSimPosition;
+    setSimPos(initialSimPosition);
     navRef.current = true;
     setNavigating(true);
     setPicked(null);
@@ -430,11 +578,100 @@ export default function NavApp() {
     setInfo(ni);
     void push(buildPayload(1, ni, miniMap(r, ni.snap).p, 0));
     setFitKey(0);
+  }, [buildPayload, event, profile, push, requestWake]);
+
+  useEffect(() => {
+    beginNavigationHandler.current = beginNavigation;
+  }, [beginNavigation]);
+
+  const startNav = () => {
+    if (route && destPlace) void beginNavigation(route, destPlace, startPlace, wantSim);
   };
+
+  const startFuelNavigation = useCallback(async () => {
+    const here = userRef.current;
+    if (!here) {
+      setNotice("Waiting for GPS. Allow location access before choosing a fuel station.");
+      return;
+    }
+
+    try {
+      let station = fuelStationRef.current;
+      if (
+        !station ||
+        haversine(here, station) > 10000 ||
+        !lastFuelPosition.current ||
+        haversine(here, lastFuelPosition.current) >= 1000
+      ) {
+        const stationResponse = await fetch(`/api/fuel?lat=${here.lat}&lng=${here.lng}`, { cache: "no-store" });
+        const stationData = await stationResponse.json();
+        if (!stationResponse.ok) throw new Error(stationData.error ?? "Could not find a nearby fuel station");
+        station = {
+          name: stationData.name,
+          lat: stationData.lat,
+          lng: stationData.lng,
+          distanceM: stationData.distanceM,
+        };
+        fuelStationRef.current = station;
+        setFuelStation(station);
+      }
+
+      const target: Place = { lat: station.lat, lng: station.lng, label: station.name };
+      setNotice(`Finding a route to ${station.name}…`);
+      const routeResponse = await fetch(
+        `/api/route?profile=${profileRef.current}&from=${here.lat},${here.lng}&to=${station.lat},${station.lng}`,
+      );
+      const routeData = await routeResponse.json();
+      const fuelRoute = routeResponse.ok ? parseRoute(routeData, profileRef.current) : null;
+      if (!fuelRoute) throw new Error(routeData?.error ?? "No route found to the nearest fuel station");
+
+      setDestPlace(target);
+      setDestText(target.label);
+      setStartPlace(null);
+      setStartText("");
+      setRoute(fuelRoute);
+      setRouteErr("");
+      const begin = beginNavigationHandler.current;
+      if (!begin) throw new Error("Navigation is still starting; try again");
+      await begin(fuelRoute, target, null, false);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not start navigation to a fuel station";
+      setNotice(message);
+      setFuelStatus(message);
+      fuelStatusRef.current = message;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!code) return;
+    let alive = true;
+    const poll = async () => {
+      if (commandPollInFlight.current) return;
+      commandPollInFlight.current = true;
+      try {
+        const response = await fetch(`/api/nav/command?code=${encodeURIComponent(code)}`, { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not check for ESP32 actions");
+        const data = await response.json();
+        if (alive && data.command === "nearest_fuel") void startFuelNavigation();
+      } catch {
+        // The next poll retries while the browser remains online.
+      } finally {
+        commandPollInFlight.current = false;
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 1500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [code, startFuelNavigation]);
 
   const endNav = () => {
     navRef.current = false;
+    simActiveRef.current = false;
     setNavigating(false);
+    setSimActive(false);
     setArrived(false);
     setInfo(null);
     setRerouting(false);
@@ -506,6 +743,7 @@ export default function NavApp() {
               </div>
             </div>
             {rerouting && <div className="bg-amber-500 px-4 py-1 text-sm font-medium text-white">Rerouting…</div>}
+            {notice && <div className="bg-amber-500 px-4 py-1 text-sm font-medium text-white">{notice}</div>}
             {simActive && (
               <div className="flex items-center justify-between bg-emerald-900 px-4 py-1.5 text-xs">
                 <span>🧪 Simulated drive</span>
@@ -622,6 +860,24 @@ export default function NavApp() {
                 }}
                 bias={bias}
               />
+
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                <div className="min-w-0">
+                  <div className="font-semibold">Nearest fuel station</div>
+                  <div className="truncate">
+                    {fuelStation
+                      ? `${fuelStation.name} · ${fmtDist(fuelStation.distanceM)}`
+                      : fuelStatus}
+                  </div>
+                </div>
+                <button
+                  onClick={startFuelNavigation}
+                  disabled={!fuelStation}
+                  className="shrink-0 rounded-full bg-amber-600 px-3 py-1.5 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Navigate
+                </button>
+              </div>
 
               {gpsErr && (
                 <div className="flex items-start justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">

@@ -248,7 +248,8 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
           </li>
           <li>
             Keep the phone app open and allow location access for GPS, weather location, fuel-station lookup and button-triggered
-            navigation. The ESP32 refreshes weather from Open-Meteo using the phone's latest GPS coordinates; fuel data uses OpenStreetMap.
+            navigation. The ESP32 calls Open-Meteo directly using the latest GPS coordinates, refreshing after about 3 km of travel
+            (at most once a minute) or every 10 minutes; fuel data uses OpenStreetMap.
             The odometer is an estimate from GPS movement,
             shown to 0.01 km; it is not a wheel-sensor measurement.
           </li>

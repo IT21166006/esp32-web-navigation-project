@@ -218,6 +218,7 @@ struct Nav {
   bool     gps = false;
   double   lat = 0, lng = 0;
   float    acc = 1000, tempC = -100;
+  float    humidityPct = -1, precipitationMm = -1, windKmh = -1;
   int32_t  fuelDistanceM = -1;
   double   fuelLat = 0, fuelLng = 0;
   char     localTime[12] = "";
@@ -265,33 +266,54 @@ const char* weatherDescription(int code) {
   return "Unknown";
 }
 
-bool fetchWeather(HTTPClient& http, WiFiClientSecure& secure, double latitude, double longitude) {
+double distanceMeters(double lat1, double lng1, double lat2, double lng2) {
+  const double rad = PI / 180.0;
+  const double latitude1 = lat1 * rad, latitude2 = lat2 * rad;
+  const double deltaLatitude = (lat2 - lat1) * rad;
+  const double deltaLongitude = (lng2 - lng1) * rad;
+  const double a = sin(deltaLatitude / 2) * sin(deltaLatitude / 2) +
+    cos(latitude1) * cos(latitude2) * sin(deltaLongitude / 2) * sin(deltaLongitude / 2);
+  const double boundedA = fmin(1.0, fmax(0.0, a));
+  return 6371000.0 * 2.0 * atan2(sqrt(boundedA), sqrt(1.0 - boundedA));
+}
+
+bool fetchWeather(double latitude, double longitude) {
+  WiFiClientSecure weatherClient;
+  weatherClient.setInsecure();
+  HTTPClient weatherHttp;
+  weatherHttp.setConnectTimeout(8000);
+  weatherHttp.setTimeout(10000);
   String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(latitude, 6) +
     "&longitude=" + String(longitude, 6) +
-    "&current=temperature_2m,weather_code&temperature_unit=celsius&timezone=auto";
-  if (!http.begin(secure, url)) {
+    "&current=temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m&timezone=Asia%2FColombo";
+  if (!weatherHttp.begin(weatherClient, url)) {
     Serial.println("Weather request could not connect");
     return false;
   }
 
-  const int responseCode = http.GET();
+  const int responseCode = weatherHttp.GET();
   if (responseCode != HTTP_CODE_OK) {
     Serial.printf("Weather HTTP error: %d\n", responseCode);
-    http.end();
+    weatherHttp.end();
     return false;
   }
 
+  const String body = weatherHttp.getString();
+  weatherHttp.end();
   JsonDocument weatherDoc;
-  const DeserializationError error = deserializeJson(weatherDoc, http.getStream());
-  http.end();
+  const DeserializationError error = deserializeJson(weatherDoc, body);
   if (error) {
     Serial.printf("Weather JSON error: %s\n", error.c_str());
     return false;
   }
 
   const float temperatureC = weatherDoc["current"]["temperature_2m"] | -100.0f;
+  const float humidityPct = weatherDoc["current"]["relative_humidity_2m"] | -1.0f;
+  const float precipitationMm = weatherDoc["current"]["precipitation"] | -1.0f;
   const int code = weatherDoc["current"]["weather_code"] | -1;
-  if (!isfinite(temperatureC) || temperatureC <= -99.0f || code < 0) {
+  const float windKmh = weatherDoc["current"]["wind_speed_10m"] | -1.0f;
+  if (!isfinite(temperatureC) || temperatureC <= -99.0f || code < 0 ||
+      !isfinite(humidityPct) || !isfinite(precipitationMm) || !isfinite(windKmh)) {
     Serial.println("Weather response is missing current conditions");
     return false;
   }
@@ -299,9 +321,13 @@ bool fetchWeather(HTTPClient& http, WiFiClientSecure& secure, double latitude, d
   const char* description = weatherDescription(code);
   xSemaphoreTake(mtx, portMAX_DELAY);
   nav.tempC = temperatureC;
+  nav.humidityPct = humidityPct;
+  nav.precipitationMm = precipitationMm;
+  nav.windKmh = windKmh;
   strlcpy(nav.weather, description, sizeof(nav.weather));
   xSemaphoreGive(mtx);
-  Serial.printf("Weather updated: %.1f C, %s\n", temperatureC, description);
+  Serial.printf("Weather updated: %.1f C, %s, humidity %.0f%%, rain %.1f mm, wind %.1f km/h\n",
+    temperatureC, description, humidityPct, precipitationMm, windKmh);
   return true;
 }
 
@@ -323,12 +349,20 @@ void netTask(void*) {
   bool previousFix = false;
   double previousLat = 0, previousLng = 0;
   uint32_t previousFixAt = 0;
+  bool speedAnchorValid = false;
+  double speedAnchorLat = 0, speedAnchorLng = 0;
+  uint32_t speedAnchorAt = 0;
+  bool lastPositionValid = false;
+  double lastReceivedLat = 0, lastReceivedLng = 0;
+  uint64_t lastPayloadTimestamp = 0;
   bool odometerAnchorValid = false;
   double odometerAnchorLat = 0, odometerAnchorLng = 0;
   uint32_t odometerAnchorAt = 0;
   bool ntpConfigured = false;
   bool weatherAttempted = false;
   uint32_t lastWeatherAttempt = 0;
+  bool weatherLocationKnown = false;
+  double lastWeatherLat = 0, lastWeatherLng = 0;
 
   for (;;) {
     bool shouldFetchWeather = false;
@@ -364,10 +398,21 @@ void netTask(void*) {
           double longitude = doc["lng"] | 0.0;
           float accuracy = doc["acc"] | 1000.0f;
           float reportedSpeedKmh = doc["spd"] | 0.0f;
-          float reportedTempC = doc["tempC"] | -100.0f;
-          const char* reportedWeather = doc["weather"] | "";
-          const bool hasReportedWeather = isfinite(reportedTempC) && reportedTempC > -99.0f;
+          const uint64_t payloadTimestamp = doc["ts"] | 0ULL;
           uint32_t sampleAt = millis();
+          const bool validGps = hasGps && latitude >= -90 && latitude <= 90 &&
+            longitude >= -180 && longitude <= 180;
+          const bool newGpsSample = validGps &&
+            (payloadTimestamp != lastPayloadTimestamp ||
+             !lastPositionValid || latitude != lastReceivedLat || longitude != lastReceivedLng);
+          if (!validGps) {
+            lastPositionValid = false;
+          } else if (newGpsSample) {
+            if (payloadTimestamp != 0) lastPayloadTimestamp = payloadTimestamp;
+            lastReceivedLat = latitude;
+            lastReceivedLng = longitude;
+            lastPositionValid = true;
+          }
 
           xSemaphoreTake(mtx, portMAX_DELAY);
           nav.s   = nextState;
@@ -375,18 +420,10 @@ void netTask(void*) {
           nav.d   = doc["d"]   | 0;
           nav.rem = doc["rem"] | 0;
           nav.eta = doc["eta"] | 0;
-          nav.spd = doc["spd"] | 0;
-          nav.gps = hasGps;
+          nav.gps = validGps;
           nav.lat = latitude;
           nav.lng = longitude;
           nav.acc = accuracy;
-          if (hasReportedWeather) {
-            nav.tempC = reportedTempC;
-            strlcpy(nav.weather, reportedWeather, sizeof(nav.weather));
-          } else if (nav.tempC <= -99.0f) {
-            nav.tempC = -100.0f;
-            strlcpy(nav.weather, reportedWeather, sizeof(nav.weather));
-          }
           nav.fuelDistanceM = doc["fuelDistanceM"] | -1;
           nav.fuelLat = doc["fuelLat"] | 0.0;
           nav.fuelLng = doc["fuelLng"] | 0.0;
@@ -401,35 +438,63 @@ void netTask(void*) {
             if (nav.np < sizeof(nav.pts)) nav.pts[nav.np++] = (uint8_t)(v.as<int>());
           }
 
-          if (hasGps && accuracy <= 50.0f) {
+          if (!validGps) {
+            speedAnchorValid = false;
+            nav.spd = 0;
+          } else if (newGpsSample) {
+            if (!speedAnchorValid) {
+              speedAnchorLat = latitude;
+              speedAnchorLng = longitude;
+              speedAnchorAt = sampleAt;
+              speedAnchorValid = true;
+              if (isfinite(reportedSpeedKmh) && reportedSpeedKmh > 0.5f && reportedSpeedKmh <= 200.0f) {
+                nav.spd = reportedSpeedKmh;
+              }
+            } else {
+              const uint32_t elapsedMs = sampleAt - speedAnchorAt;
+              const double distance = distanceMeters(speedAnchorLat, speedAnchorLng, latitude, longitude);
+              const float minDistance = fmax(2.5f, fmin(5.0f, accuracy * 0.25f));
+              if (isfinite(reportedSpeedKmh) && reportedSpeedKmh > 0.5f && reportedSpeedKmh <= 200.0f) {
+                nav.spd = reportedSpeedKmh;
+                speedAnchorLat = latitude;
+                speedAnchorLng = longitude;
+                speedAnchorAt = sampleAt;
+              } else if (elapsedMs >= 2000 && distance >= minDistance) {
+                const float measuredSpeedKmh = (float)(distance * 3600.0 / elapsedMs);
+                nav.spd = isfinite(measuredSpeedKmh) && measuredSpeedKmh <= 200.0f
+                  ? measuredSpeedKmh : 0.0f;
+                speedAnchorLat = latitude;
+                speedAnchorLng = longitude;
+                speedAnchorAt = sampleAt;
+              } else if (elapsedMs >= 7000) {
+                nav.spd = 0;
+                speedAnchorLat = latitude;
+                speedAnchorLng = longitude;
+                speedAnchorAt = sampleAt;
+              }
+            }
+          } else if (speedAnchorValid && sampleAt - speedAnchorAt >= 8000) {
+            nav.spd = 0;
+          }
+
+          if (validGps && accuracy <= 50.0f) {
             if (!previousFix) {
               odometerAnchorLat = latitude;
               odometerAnchorLng = longitude;
               odometerAnchorAt = sampleAt;
               odometerAnchorValid = true;
             } else if (sampleAt - previousFixAt <= 10000) {
-              const double rad = PI / 180.0;
-              const double lat1 = previousLat * rad, lat2 = latitude * rad;
-              const double dLat = (latitude - previousLat) * rad;
-              const double dLng = (longitude - previousLng) * rad;
-              const double a = sin(dLat / 2) * sin(dLat / 2) +
-                cos(lat1) * cos(lat2) * sin(dLng / 2) * sin(dLng / 2);
-              const double distance = 6371000.0 * 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+              const double distance = distanceMeters(previousLat, previousLng, latitude, longitude);
               const double seconds = (sampleAt - previousFixAt) / 1000.0;
               bool counted = false;
-              if (reportedSpeedKmh >= 3.0f && distance >= 1.0 && seconds > 0 && distance / seconds <= 55.0) {
+              if (nav.spd >= 3.0f && distance >= 1.0 && seconds > 0 && distance / seconds <= 55.0) {
                 odometerMeters += (uint32_t)lround(distance);
                 odometerDirty = true;
                 counted = true;
               }
               if (!counted && odometerAnchorValid) {
-                const double anchorLat1 = odometerAnchorLat * rad;
-                const double anchorLat2 = latitude * rad;
-                const double anchorDLat = (latitude - odometerAnchorLat) * rad;
-                const double anchorDLng = (longitude - odometerAnchorLng) * rad;
-                const double anchorA = sin(anchorDLat / 2) * sin(anchorDLat / 2) +
-                  cos(anchorLat1) * cos(anchorLat2) * sin(anchorDLng / 2) * sin(anchorDLng / 2);
-                const double anchorDistance = 6371000.0 * 2.0 * atan2(sqrt(anchorA), sqrt(1.0 - anchorA));
+                const double anchorDistance = distanceMeters(
+                  odometerAnchorLat, odometerAnchorLng, latitude, longitude);
                 const double anchorSeconds = (sampleAt - odometerAnchorAt) / 1000.0;
                 const double minDistance = fmax(4.0, fmin(30.0, accuracy * 1.5));
                 if (anchorDistance >= minDistance && anchorSeconds > 0 && anchorDistance / anchorSeconds <= 55.0) {
@@ -454,13 +519,23 @@ void netTask(void*) {
           }
           xSemaphoreGive(mtx);
 
-          if (hasGps && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180 &&
-              (!weatherAttempted || millis() - lastWeatherAttempt >= 600000)) {
+          const uint32_t weatherNow = millis();
+          const bool validWeatherLocation = validGps;
+          const bool movedForWeather = !weatherLocationKnown ||
+            distanceMeters(lastWeatherLat, lastWeatherLng, latitude, longitude) >= 3000.0;
+          const bool weatherIntervalElapsed =
+            !weatherAttempted || weatherNow - lastWeatherAttempt >= 600000;
+          const bool movedCooldownElapsed =
+            movedForWeather && weatherAttempted && weatherNow - lastWeatherAttempt >= 60000;
+          if (validWeatherLocation && (weatherIntervalElapsed || movedCooldownElapsed)) {
             shouldFetchWeather = true;
             weatherLatitude = latitude;
             weatherLongitude = longitude;
             weatherAttempted = true;
-            lastWeatherAttempt = millis();
+            lastWeatherAttempt = weatherNow;
+            lastWeatherLat = latitude;
+            lastWeatherLng = longitude;
+            weatherLocationKnown = true;
           }
 
           uint32_t bs = doc["bs"] | 0;
@@ -482,7 +557,7 @@ void netTask(void*) {
       linkOk = false;
     }
 
-    if (shouldFetchWeather) fetchWeather(http, secure, weatherLatitude, weatherLongitude);
+    if (shouldFetchWeather) fetchWeather(weatherLatitude, weatherLongitude);
 
     if (pendingFuelCommand) {
       pendingFuelCommand = false;
@@ -723,9 +798,19 @@ void drawWeatherPage(const Nav& n) {
   char value[16];
   snprintf(value, sizeof(value), "%.1f C", n.tempC);
   u8g2.setFont(u8g2_font_logisoso24_tr);
-  drawCentered(value, 43);
-  u8g2.setFont(u8g2_font_6x10_tr);
-  drawCentered(n.weather, 61);
+  drawCentered(value, 37);
+  u8g2.setFont(u8g2_font_5x7_tr);
+  drawCentered(n.weather, 45);
+  char humidity[8], precipitation[10], details[30], wind[20];
+  if (n.humidityPct >= 0) snprintf(humidity, sizeof(humidity), "%.0f%%", n.humidityPct);
+  else strlcpy(humidity, "--", sizeof(humidity));
+  if (n.precipitationMm >= 0) snprintf(precipitation, sizeof(precipitation), "%.1fmm", n.precipitationMm);
+  else strlcpy(precipitation, "--", sizeof(precipitation));
+  snprintf(details, sizeof(details), "RH %s Rain %s", humidity, precipitation);
+  if (n.windKmh >= 0) snprintf(wind, sizeof(wind), "Wind %.0f km/h", n.windKmh);
+  else strlcpy(wind, "Wind --", sizeof(wind));
+  drawCentered(details, 54);
+  drawCentered(wind, 63);
 }
 
 void drawFuelPage(const Nav& n) {

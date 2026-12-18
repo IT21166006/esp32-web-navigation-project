@@ -81,9 +81,9 @@ export default async function SetupPage() {
       <Section n={0} title="How it works">
         <div className="grid gap-3 sm:grid-cols-3">
           {[
-            ["📱 Phone / PC browser", "Provides GPS, local date/time, current-area weather, nearest fuel station and turn-by-turn navigation. Spoken directions are optional."],
-            ["☁️ Web server (this app)", "Stores the live navigation/display data and forwards the ESP32 fuel-station navigation request to the phone app."],
-            ["🔌 ESP32", "Connects to WiFi, updates six OLED screens, keeps a GPS-based odometer and plays turn alert beeps on the speaker."],
+            ["📱 Phone / PC browser", "Provides GPS, nearby weather, nearest fuel station and turn-by-turn navigation. Keep this page open with location permission to record trips."],
+            ["☁️ Web server (this app)", "Uses free Open-Meteo weather data and stores trip summaries with GPS speed samples for the dashboard."],
+            ["🔌 ESP32", "Connects to WiFi, gets local time from free NTP servers, updates six OLED screens, keeps a GPS-based odometer and plays turn alert beeps."],
           ].map(([t, d]) => (
             <div key={t} className="rounded-xl bg-slate-50 p-4 ring-1 ring-slate-200">
               <div className="font-semibold text-slate-900">{t}</div>
@@ -165,11 +165,12 @@ Louder (recommended) – use a transistor so the pin isn't overloaded:
         </ol>
       </Section>
 
-      <Section n={3} title="Edit the 4 settings and upload">
+      <Section n={3} title="Edit settings and upload">
         <Pre copy>{`const char* WIFI_SSID  = "YOUR_WIFI_NAME";
 const char* WIFI_PASS  = "YOUR_WIFI_PASSWORD";
 const char* SERVER_URL = "${serverUrl}";
-const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 chip)`}</Pre>
+const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 chip)
+const char* TIME_ZONE  = "UTC-5:30"; // POSIX timezone for Asia/Colombo`}</Pre>
         <ul className="list-disc space-y-1 pl-5">
           <li>
             <Code>SERVER_URL</Code> is the address of this web app as seen from the ESP32 (it was auto-filled from the address you
@@ -180,7 +181,11 @@ const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 
             <Code>PAIR_CODE</Code> – 4 to 12 letters/digits. Open the map app, tap the <b>ESP32 offline</b> chip and you will see (and
             can change) your code. Both sides must match.
           </li>
-          <li>Click <b>Upload</b>. Open Serial Monitor at 115200 baud to see status. The logo splash displays for 3 seconds, followed by the TDmaxer Bike Navigator title.</li>
+          <li>
+            Set <Code>TIME_ZONE</Code> as a POSIX timezone string. <Code>UTC-5:30</Code> represents Asia/Colombo (UTC+05:30).
+            The ESP32 gets accurate time from free NTP servers; no time API key is required.
+          </li>
+          <li>Click <b>Upload</b>. Open Serial Monitor at 115200 baud to see status. The splash image displays by itself for 3 seconds.</li>
         </ul>
         <details className="rounded-xl border border-slate-200">
           <summary className="cursor-pointer select-none rounded-xl bg-slate-50 px-4 py-3 font-semibold text-slate-800">
@@ -203,9 +208,8 @@ const char* PAIR_CODE  = "ABC123";   // copy it from the web app (tap the ESP32 
           <b>all free, no API keys needed</b> (a Google Maps version would need a billing-enabled API key; this keeps your setup
           simple and the turn-by-turn data is just as good).
         </p>
-        <Pre copy>{`        # 1) install & create/update the database tables
+        <Pre copy>{`                # 1) install dependencies
 npm install
-npx drizzle-kit push
 
 # 2) run (listen on all interfaces so the ESP32 on your WiFi can reach it)
 npm run build && npm run start -- -H 0.0.0.0 -p 3000
@@ -216,6 +220,10 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
           such as <Code>npx localtunnel --port 3000</Code> / <Code>cloudflared tunnel --url http://localhost:3000</Code> /{" "}
           <Code>ngrok http 3000</Code>. Use that same HTTPS address as <Code>SERVER_URL</Code> in the sketch (the firmware supports
           both http and https).
+        </p>
+        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+          Trip history needs its additive database tables once. Run <Code>drizzle/0001_trip_tracking.sql</Code> in your PostgreSQL
+          provider’s SQL console before opening the dashboard.
         </p>
       </Section>
 
@@ -242,6 +250,12 @@ npm run build && npm run start -- -H 0.0.0.0 -p 3000
             Keep the phone app open and allow location access for GPS, time, weather, fuel-station lookup and button-triggered
             navigation. Weather and fuel data use Open-Meteo and OpenStreetMap. The odometer is an estimate from GPS movement,
             shown to 0.01 km; it is not a wheel-sensor measurement.
+          </li>
+          <li>
+            Ride history starts recording when GPS speed reaches 3 km/h and ends the trip after speed remains below 3 km/h for
+            2 minutes. Samples are saved about every 5 seconds. Open <Link href="/dashboard" className="font-medium text-blue-600 underline">Ride dashboard</Link>
+            for monthly totals, daily distances, trip lists and point-by-point speed details. Tracking only runs while this page
+            is open with location permission.
           </li>
           <li>
             If you leave the route the app says “Off route, recalculating” and automatically plans a new one.

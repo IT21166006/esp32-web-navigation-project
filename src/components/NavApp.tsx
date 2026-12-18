@@ -30,7 +30,7 @@ const MapView = dynamic(() => import("./MapView"), {
   loading: () => <div className="absolute inset-0 grid place-items-center bg-slate-200 text-slate-500">Loading map…</div>,
 });
 
-type GpsPos = LatLng & { acc?: number; speed?: number | null };
+type GpsPos = LatLng & { acc?: number; speed?: number | null; timestamp?: number };
 type FuelStation = LatLng & { name: string; distanceM: number };
 type WeatherNow = { temperatureC: number; description: string };
 
@@ -69,6 +69,7 @@ export default function NavApp() {
   const [voiceOn, setVoiceOn] = useState(false);
   const [picked, setPicked] = useState<(LatLng & { label?: string }) | null>(null);
   const [deviceOnline, setDeviceOnline] = useState(false);
+  const [tripStatus, setTripStatus] = useState("Waiting for GPS");
   const [showDevice, setShowDevice] = useState(false);
   const [showSteps, setShowSteps] = useState(false);
   const [notice, setNotice] = useState("");
@@ -100,6 +101,10 @@ export default function NavApp() {
   const simMultRef = useRef(3);
   const wakeLock = useRef<{ release: () => Promise<void> } | null>(null);
   const firstFix = useRef(true);
+  const tripRequestInFlight = useRef(false);
+  const lastTripPostAt = useRef(0);
+  const latestSpeedKmh = useRef(0);
+  const speedBaseline = useRef<{ position: GpsPos; at: number } | null>(null);
   const eng = useRef({ hint: 0, off: 0, stepKey: -1, said: 0, bs: 0, bt: 0 as number, rerouting: false, lastPush: 0 });
   const tickRef = useRef<(p: GpsPos) => void>(() => {});
 
@@ -133,7 +138,7 @@ export default function NavApp() {
   }, []);
 
   // GPS permission + tracking
-  const refreshLocalData = (p: GpsPos) => {
+  const refreshLocalData = useCallback((p: GpsPos) => {
     const now = Date.now();
     const previousFuelPosition = lastFuelPosition.current;
     const movedForFuel = !previousFuelPosition || haversine(previousFuelPosition, p) >= 1000;
@@ -194,9 +199,44 @@ export default function NavApp() {
           setFuelStatus(message);
         });
     }
-  };
+  }, []);
 
-  const startGps = () => {
+  const recordTripPoint = useCallback(async (position: GpsPos, speedKmh: number) => {
+    if (!codeRef.current || simActiveRef.current || tripRequestInFlight.current) return;
+    const now = Date.now();
+    if (now - lastTripPostAt.current < 4_500) return;
+    if (position.acc === undefined || !Number.isFinite(position.acc) || position.acc > 50) {
+      setTripStatus("Waiting for accurate GPS");
+      return;
+    }
+
+    lastTripPostAt.current = now;
+    tripRequestInFlight.current = true;
+    try {
+      const response = await fetch("/api/trips", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: codeRef.current,
+          lat: position.lat,
+          lng: position.lng,
+          accuracyM: position.acc,
+          speedKmh: Math.max(0, Math.min(300, speedKmh)),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Trip recording failed");
+      if (data.ended) setTripStatus("Trip saved");
+      else if (data.active) setTripStatus("Recording ride");
+      else setTripStatus("Ready — recording starts at 3 km/h");
+    } catch (error) {
+      setTripStatus(error instanceof Error ? "Trip history unavailable" : "Trip recording failed");
+    } finally {
+      tripRequestInFlight.current = false;
+    }
+  }, []);
+
+  const startGps = useCallback(() => {
     if (!("geolocation" in navigator)) {
       setGpsErr("This browser has no GPS / geolocation support.");
       return () => {};
@@ -209,10 +249,29 @@ export default function NavApp() {
           lng: g.coords.longitude,
           acc: g.coords.accuracy,
           speed: g.coords.speed,
+          timestamp: g.timestamp,
         };
+        const nativeSpeed = p.speed != null && p.speed >= 0 ? p.speed * 3.6 : null;
+        if (nativeSpeed !== null) {
+          latestSpeedKmh.current = nativeSpeed;
+          speedBaseline.current = { position: p, at: g.timestamp };
+        } else {
+          const baseline = speedBaseline.current;
+          const elapsedSeconds = baseline ? (g.timestamp - baseline.at) / 1000 : 0;
+          if (!baseline || elapsedSeconds >= 5) {
+            const displacement = baseline ? haversine(baseline.position, p) : 0;
+            const minimumMovement = Math.max(5, Math.min(20, (p.acc ?? 30) * 0.75));
+            latestSpeedKmh.current =
+              baseline && elapsedSeconds > 0 && displacement >= minimumMovement
+                ? (displacement / elapsedSeconds) * 3.6
+                : 0;
+            speedBaseline.current = { position: p, at: g.timestamp };
+          }
+        }
         userRef.current = p;
         setUser(p);
         refreshLocalData(p);
+        void recordTripPoint(p, latestSpeedKmh.current);
         setGpsErr("");
         if (firstFix.current) {
           firstFix.current = false;
@@ -229,11 +288,22 @@ export default function NavApp() {
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 },
     );
     return () => navigator.geolocation.clearWatch(id);
-  };
+  }, [recordTripPoint, refreshLocalData]);
   useEffect(() => {
     const stop = startGps();
     return stop;
-  }, []);
+  }, [startGps]);
+
+  useEffect(() => {
+    if (!code) return;
+    const timer = setInterval(() => {
+      const position = userRef.current;
+      if (!position) return;
+      const isStale = Date.now() - (position.timestamp ?? 0) > 10_000;
+      void recordTripPoint(position, isStale ? 0 : latestSpeedKmh.current);
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [code, recordTripPoint]);
 
   // device online status
   useEffect(() => {
@@ -351,7 +421,7 @@ export default function NavApp() {
 
   const pushIdle = useCallback(() => {
     const location = userRef.current;
-    const speed = location?.speed != null && location.speed >= 0 ? location.speed * 3.6 : 0;
+    const speed = location?.speed != null && location.speed >= 0 ? location.speed * 3.6 : latestSpeedKmh.current;
     return push({
       s: 0,
       m: 0,
@@ -449,7 +519,7 @@ export default function NavApp() {
     const mm = miniMap(r, ni.snap);
     setInfo(ni);
     setHeading(mm.heading);
-    const spd = p.speed != null && p.speed >= 0 ? p.speed * 3.6 : 0;
+    const spd = p.speed != null && p.speed >= 0 ? p.speed * 3.6 : latestSpeedKmh.current;
     setSpeedKmh(spd);
 
     if (!simActiveRef.current) {
@@ -773,17 +843,22 @@ export default function NavApp() {
                 <span className="grid h-7 w-7 place-items-center rounded-lg bg-blue-600 text-sm text-white">➤</span>
                 <span className="font-semibold text-slate-800">ESP Navigator</span>
               </div>
-              <button
-                onClick={() => setShowDevice((v) => !v)}
-                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                  deviceOnline
-                    ? "border-emerald-300 bg-emerald-50 text-emerald-700"
-                    : "border-slate-300 bg-slate-50 text-slate-600"
-                }`}
-              >
-                <span className={`h-2 w-2 rounded-full ${deviceOnline ? "bg-emerald-500" : "bg-slate-400"}`} />
-                ESP32 {deviceOnline ? "online" : "offline"}
-              </button>
+              <div className="flex items-center gap-2">
+                <Link href="/dashboard" className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200">
+                  Ride dashboard
+                </Link>
+                <button
+                  onClick={() => setShowDevice((v) => !v)}
+                  className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
+                    deviceOnline
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                      : "border-slate-300 bg-slate-50 text-slate-600"
+                  }`}
+                >
+                  <span className={`h-2 w-2 rounded-full ${deviceOnline ? "bg-emerald-500" : "bg-slate-400"}`} />
+                  ESP32 {deviceOnline ? "online" : "offline"}
+                </button>
+              </div>
             </div>
 
             {showDevice && (
@@ -878,6 +953,7 @@ export default function NavApp() {
                   Navigate
                 </button>
               </div>
+              <p className="px-1 text-[11px] text-slate-500">Ride history: {tripStatus} · app and location permission must stay active</p>
 
               {gpsErr && (
                 <div className="flex items-start justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">

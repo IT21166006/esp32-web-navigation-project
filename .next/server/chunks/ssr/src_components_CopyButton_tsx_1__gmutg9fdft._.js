@@ -1,0 +1,3 @@
+module.exports=[99209,a=>{"use strict";var b=a.i(87924),c=a.i(72131);a.s(["default",0,function({text:a,label:d="Copy"}){let[e,f]=(0,c.useState)(!1);return(0,b.jsx)("button",{type:"button",onClick:async()=>{try{await navigator.clipboard.writeText(a)}catch{let b=document.createElement("textarea");b.value=a,document.body.appendChild(b),b.select(),document.execCommand("copy"),b.remove()}f(!0),setTimeout(()=>f(!1),1800)},className:"rounded-md bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700",children:e?"Copied ✓":d})}])}];
+
+//# sourceMappingURL=src_components_CopyButton_tsx_1__gmutg9fdft._.js.map

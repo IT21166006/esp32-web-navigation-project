@@ -1,0 +1,15 @@
+{
+  "/_global-error/page": "app/_global-error/page.js",
+  "/_not-found/page": "app/_not-found/page.js",
+  "/api/firmware/route": "app/api/firmware/route.js",
+  "/api/fuel/route": "app/api/fuel/route.js",
+  "/api/geocode/route": "app/api/geocode/route.js",
+  "/api/health/route": "app/api/health/route.js",
+  "/api/nav/command/route": "app/api/nav/command/route.js",
+  "/api/nav/state/route": "app/api/nav/state/route.js",
+  "/api/nav/update/route": "app/api/nav/update/route.js",
+  "/api/route/route": "app/api/route/route.js",
+  "/api/weather/route": "app/api/weather/route.js",
+  "/page": "app/page.js",
+  "/setup/page": "app/setup/page.js"
+}
